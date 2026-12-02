@@ -2,6 +2,7 @@ import { onRequest } from "firebase-functions/v2/https";
 import { onDocumentCreated, onDocumentWritten } from "firebase-functions/v2/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { onInit } from "firebase-functions/v2/core";
+import { addAttemptToSummary } from "./leaderboard.js";
 
 import { defineSecret } from "firebase-functions/params";
 
@@ -10,6 +11,8 @@ let auth;
 let db;
 let FieldValue;
 let Timestamp;
+let FieldPath;
+let AggregateField;
 
 onInit(async () => {
   const [appSdk, authSdk, firestoreSdk] = await Promise.all([
@@ -21,7 +24,7 @@ onInit(async () => {
   app = appSdk.getApp();
   auth = authSdk.getAuth(app);
   db = firestoreSdk.getFirestore(app);
-  ({ FieldValue, Timestamp } = firestoreSdk);
+  ({ FieldValue, Timestamp, FieldPath, AggregateField } = firestoreSdk);
 });
 
 const paystackSecretKey = defineSecret("PAYSTACK_SECRET_KEY");
@@ -62,12 +65,12 @@ const getNotificationChannel = (settings, channel, category) => {
     : false;
 };
 
-const createUserNotification = async (userId, notification) => {
+const createUserNotification = async (userId, notification, existingUserData = null) => {
   if (!NOTIFICATION_CATEGORIES.has(notification.category)) return;
   const userRef = db.collection("users").doc(userId);
-  const userSnap = await userRef.get();
-  if (!userSnap.exists) return;
-  const settings = userSnap.data()?.notificationSettings || {};
+  const userData = existingUserData || (await userRef.get()).data();
+  if (!userData) return;
+  const settings = userData.notificationSettings || {};
   const inAppEnabled = getNotificationChannel(settings, "inApp", notification.category);
   if (!inAppEnabled) return;
   const notificationRef = userRef.collection("notifications").doc(notification.id);
@@ -82,6 +85,49 @@ const createUserNotification = async (userId, notification) => {
   }).catch((error) => {
     if (error.code !== 6 && error.code !== "already-exists") throw error;
   });
+};
+
+const OPT_IN_PAGE_SIZE = 200;
+
+const forEachOptedInUser = async (category, callback) => {
+  const fields = [
+    `notificationSettings.inApp.${category}`,
+    `notificationSettings.${category}`,
+  ];
+  const cursors = [null, null];
+  const finished = [false, false];
+  const processedIds = new Set();
+
+  while (finished.some((isFinished) => !isFinished)) {
+    const pages = await Promise.all(fields.map(async (field, index) => {
+      if (finished[index]) return null;
+      let usersQuery = db.collection("users")
+        .where(field, "==", true)
+        .orderBy(FieldPath.documentId())
+        .limit(OPT_IN_PAGE_SIZE);
+      if (cursors[index]) usersQuery = usersQuery.startAfter(cursors[index]);
+      return usersQuery.get();
+    }));
+
+    const users = new Map();
+    pages.forEach((page, index) => {
+      if (!page) return;
+      if (page.size < OPT_IN_PAGE_SIZE) finished[index] = true;
+      if (!page.empty) cursors[index] = page.docs[page.docs.length - 1];
+      page.docs.forEach((userSnap) => users.set(userSnap.id, userSnap));
+    });
+
+    const pendingUsers = [...users.values()].filter((userSnap) => {
+      if (processedIds.has(userSnap.id)) return false;
+      processedIds.add(userSnap.id);
+      return true;
+    });
+    for (let index = 0; index < pendingUsers.length; index += 25) {
+      await Promise.all(pendingUsers.slice(index, index + 25).map((userSnap) =>
+        callback(userSnap, userSnap.data()),
+      ));
+    }
+  }
 };
 
 const isPremiumActive = (userData, now = Date.now()) => {
@@ -256,7 +302,7 @@ const buildFallbackRecommendations = (attempts = []) => {
 };
 
 export const verifyPaystackPayment = onRequest(
-  { secrets: [paystackSecretKey] },
+  { cors: true, secrets: [paystackSecretKey] },
   async (req, res) => {
     setCorsHeaders(res);
 
@@ -471,14 +517,13 @@ export const notifyNewPublishedPaper = onDocumentWritten(
     const paper = event.data?.after.data();
     const wasPublished = event.data?.before.data()?.isPublished === true;
     if (!paper || paper.isPublished !== true || wasPublished) return;
-    const users = await db.collection("users").get();
-    await Promise.all(users.docs.map((userSnap) => createUserNotification(userSnap.id, {
+    await forEachOptedInUser("questions", (userSnap, userData) => createUserNotification(userSnap.id, {
       id: `paper-${event.params.paperId}`,
       category: "questions",
       title: "New past questions are available",
       message: `${paper.subjectName || "A subject"} ${paper.year || ""} has been added to the library.`,
       href: "/dashboard/past-questions",
-    })));
+    }, userData));
   },
 );
 
@@ -499,17 +544,38 @@ export const sendStudyNotificationSchedules = onSchedule(
     const todayKey = getDateKeyInAccra(now);
     const weekday = getWeekdayInAccra(now);
     const currentTime = getHourMinuteInAccra(now);
-    const users = await db.collection("users").get();
-    await Promise.all(users.docs.map(async (userSnap) => {
-      const settings = userSnap.data().notificationSettings || {};
+    if (weekday === "Mon" && currentTime === "08:00") {
+      const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+      await forEachOptedInUser("weekly", async (userSnap, userData) => {
+        const attempts = await userSnap.ref.collection("mockAttempts")
+          .where("completedAt", ">=", Timestamp.fromDate(weekAgo));
+        const totals = await attempts.aggregate({
+          count: AggregateField.count(),
+          scoreTotal: AggregateField.sum("score"),
+        }).get();
+        const { count, scoreTotal } = totals.data();
+        if (count > 0) {
+          const average = Math.round((scoreTotal || 0) / count);
+          await createUserNotification(userSnap.id, {
+            id: `weekly-summary-${todayKey}`,
+            category: "weekly",
+            title: "Your weekly study summary",
+            message: `You completed ${count} mock exam${count === 1 ? "" : "s"} this week with an average score of ${average}%.`,
+            href: "/dashboard/performance",
+          }, userData);
+        }
+      });
+    }
+
+    await forEachOptedInUser("mocks", async (userSnap, userData) => {
+      const settings = userData.notificationSettings || {};
       const schedule = settings.schedule || {};
-      const userRef = userSnap.ref;
       if (getNotificationChannel(settings, "inApp", "mocks")
         && weekday === (schedule.reminderDay || "Sun") && currentTime === (schedule.reminderTime || "17:00")) {
         const dayStart = new Date(`${todayKey}T00:00:00Z`);
         const [recentMocks, recentTheoryMocks] = await Promise.all([
-          userRef.collection("mockAttempts").where("completedAt", ">=", Timestamp.fromDate(dayStart)).limit(1).get(),
-          userRef.collection("mockTheoryAttempts").where("completedAt", ">=", Timestamp.fromDate(dayStart)).limit(1).get(),
+          userSnap.ref.collection("mockAttempts").where("completedAt", ">=", Timestamp.fromDate(dayStart)).limit(1).get(),
+          userSnap.ref.collection("mockTheoryAttempts").where("completedAt", ">=", Timestamp.fromDate(dayStart)).limit(1).get(),
         ]);
         if (recentMocks.empty && recentTheoryMocks.empty) await createUserNotification(userSnap.id, {
           id: `mock-reminder-${todayKey}`,
@@ -517,30 +583,13 @@ export const sendStudyNotificationSchedules = onSchedule(
           title: "Your weekly mock exam reminder",
           message: "Set aside a little time for a timed practice paper this week.",
           href: "/dashboard/mock-exams",
-        });
+        }, userData);
       }
-      if (weekday === "Mon" && currentTime === "08:00"
-        && getNotificationChannel(settings, "inApp", "weekly")) {
-        const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        const attempts = await userRef.collection("mockAttempts")
-          .where("completedAt", ">=", Timestamp.fromDate(weekAgo)).get();
-        if (!attempts.empty) {
-          const scores = attempts.docs.map((attempt) => Number(attempt.data().score) || 0);
-          const average = Math.round(scores.reduce((total, score) => total + score, 0) / scores.length);
-          await createUserNotification(userSnap.id, {
-            id: `weekly-summary-${todayKey}`,
-            category: "weekly",
-            title: "Your weekly study summary",
-            message: `You completed ${scores.length} mock exam${scores.length === 1 ? "" : "s"} this week with an average score of ${average}%.`,
-            href: "/dashboard/performance",
-          });
-        }
-      }
-    }));
+    });
   },
 );
 
-export const getMyEntitlements = onRequest(async (req, res) => {
+export const getMyEntitlements = onRequest({ cors: true }, async (req, res) => {
   setCorsHeaders(res);
   if (req.method === "OPTIONS") return res.status(204).send("");
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed." });
@@ -577,7 +626,7 @@ export const getMyEntitlements = onRequest(async (req, res) => {
   }
 });
 
-export const getStudyContent = onRequest(async (req, res) => {
+export const getStudyContent = onRequest({ cors: true }, async (req, res) => {
   setCorsHeaders(res);
   if (req.method === "OPTIONS") return res.status(204).send("");
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed." });
@@ -683,7 +732,7 @@ export const getStudyContent = onRequest(async (req, res) => {
   }
 });
 
-export const reserveMockAttempt = onRequest(async (req, res) => {
+export const reserveMockAttempt = onRequest({ cors: true }, async (req, res) => {
   setCorsHeaders(res);
   if (req.method === "OPTIONS") return res.status(204).send("");
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed." });
@@ -769,7 +818,7 @@ export const reserveMockAttempt = onRequest(async (req, res) => {
   }
 });
 
-export const completeMockAttempt = onRequest(async (req, res) => {
+export const completeMockAttempt = onRequest({ cors: true }, async (req, res) => {
   setCorsHeaders(res);
   if (req.method === "OPTIONS") return res.status(204).send("");
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed." });
@@ -784,6 +833,7 @@ export const completeMockAttempt = onRequest(async (req, res) => {
     const userRef = db.collection("users").doc(decodedToken.uid);
     const reservationRef = userRef.collection("mockReservations").doc(attemptId);
     const attemptRef = userRef.collection("mockAttempts").doc(attemptId);
+    const summaryRef = db.collection("leaderboardEntries").doc(decodedToken.uid);
     const reservationSnap = await reservationRef.get();
     if (!reservationSnap.exists) return res.status(403).json({ error: "This mock exam was not started correctly." });
     const reservation = reservationSnap.data();
@@ -869,10 +919,12 @@ export const completeMockAttempt = onRequest(async (req, res) => {
       answeredCount,
       totalQuestions: questions.length,
     };
+    const completedAt = Timestamp.now();
     const result = await db.runTransaction(async (tx) => {
-      const [currentReservation, existingAttempt] = await Promise.all([
+      const [currentReservation, existingAttempt, summarySnapshot] = await Promise.all([
         tx.get(reservationRef),
         tx.get(attemptRef),
+        tx.get(summaryRef),
       ]);
       if (!currentReservation.exists) throw new Error("MOCK_RESERVATION_MISSING");
       if (existingAttempt.exists) return { alreadySaved: true };
@@ -880,7 +932,17 @@ export const completeMockAttempt = onRequest(async (req, res) => {
       tx.create(attemptRef, {
         ...attempt,
         userId: decodedToken.uid,
-        completedAt: FieldValue.serverTimestamp(),
+        completedAt,
+        leaderboardAggregated: true,
+      });
+      tx.set(summaryRef, {
+        ...addAttemptToSummary(summarySnapshot.data() || {}, {
+          ...attempt,
+          userId: decodedToken.uid,
+          completedAt,
+        }),
+        userId: decodedToken.uid,
+        updatedAt: FieldValue.serverTimestamp(),
       });
       tx.update(reservationRef, {
         status: "completed",
@@ -908,7 +970,7 @@ export const completeMockAttempt = onRequest(async (req, res) => {
   }
 });
 
-export const authorizeParentReportExport = onRequest(async (req, res) => {
+export const authorizeParentReportExport = onRequest({ cors: true }, async (req, res) => {
   setCorsHeaders(res);
   if (req.method === "OPTIONS") return res.status(204).send("");
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed." });
@@ -962,7 +1024,7 @@ export const authorizeParentReportExport = onRequest(async (req, res) => {
   }
 });
 
-export const leaderboard = onRequest(async (req, res) => {
+export const leaderboard = onRequest({ cors: true }, async (req, res) => {
   setCorsHeaders(res);
 
   if (req.method === "OPTIONS") {
@@ -974,105 +1036,72 @@ export const leaderboard = onRequest(async (req, res) => {
   }
 
   try {
-    const authHeader = req.headers.authorization || "";
-
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-
-    if (!token) {
-      return res
-        .status(401)
-        .json({ error: "Authentication required to view the leaderboard." });
+    const decodedToken = await getAuthenticatedUser(req);
+    if (!decodedToken) {
+      return res.status(401).json({ error: "Authentication required to view the leaderboard." });
     }
 
-    const decodedToken = await auth.verifyIdToken(token);
+    const entriesRef = db.collection("leaderboardEntries");
+    const [topSnapshot, viewerSnapshot, participantCountSnapshot] = await Promise.all([
+      entriesRef.orderBy("averageScore", "desc")
+        .orderBy("attemptCount", "desc")
+        .orderBy("userId", "asc")
+        .limit(10)
+        .get(),
+      entriesRef.doc(decodedToken.uid).get(),
+      entriesRef.count().get(),
+    ]);
 
-    const attemptsSnapshot = await db
-      .collectionGroup("mockAttempts")
-      .get();
-
-    const totalsByUser = new Map();
-
-    attemptsSnapshot.forEach((attemptDoc) => {
-      const attempt = attemptDoc.data();
-
-      const userId = attemptDoc.ref.parent.parent?.id || attempt.userId;
-
-      const score = Number(attempt.score);
-
-      if (!userId || !Number.isFinite(score)) return;
-
-      const totals = totalsByUser.get(userId) || {
-        totalScore: 0,
-        attemptCount: 0,
-      };
-
-      totals.totalScore += score;
-
-      totals.attemptCount += 1;
-
-      totalsByUser.set(userId, totals);
-    });
-
-    const rankedUsers = [...totalsByUser.entries()]
-
-      .map(([userId, totals]) => ({
-        userId,
-
-        averageScore: Math.round(totals.totalScore / totals.attemptCount),
-
-        attemptCount: totals.attemptCount,
-      }))
-
-      .sort(
-        (first, second) =>
-          second.averageScore - first.averageScore ||
-          second.attemptCount - first.attemptCount ||
-          first.userId.localeCompare(second.userId),
-      );
-
-    const visibleUsers = rankedUsers.slice(0, 10);
-
-    const viewerEntry = rankedUsers.find(
-      (entry) => entry.userId === decodedToken.uid,
-    );
-
-    if (
-      viewerEntry &&
-      !visibleUsers.some((entry) => entry.userId === viewerEntry.userId)
-    ) {
-      visibleUsers.push(viewerEntry);
+    const viewer = viewerSnapshot.data();
+    let viewerRank = null;
+    if (viewerSnapshot.exists) {
+      const [higherAverage, higherAttemptsAtSameAverage, earlierUserAtSameScore] = await Promise.all([
+        entriesRef.where("averageScore", ">", viewer.averageScore).count().get(),
+        entriesRef.where("averageScore", "==", viewer.averageScore)
+          .where("attemptCount", ">", viewer.attemptCount)
+          .count()
+          .get(),
+        entriesRef.where("averageScore", "==", viewer.averageScore)
+          .where("attemptCount", "==", viewer.attemptCount)
+          .where("userId", "<", decodedToken.uid)
+          .count()
+          .get(),
+      ]);
+      viewerRank = 1 + higherAverage.data().count
+        + higherAttemptsAtSameAverage.data().count
+        + earlierUserAtSameScore.data().count;
     }
 
-    const userProfiles = await Promise.all(
-      visibleUsers.map((entry) =>
-        db.collection("users").doc(entry.userId).get(),
-      ),
-    );
+    const visibleEntries = topSnapshot.docs.map((document, index) => ({
+      ...document.data(),
+      rank: index + 1,
+    }));
+    if (viewer && !visibleEntries.some((entry) => entry.userId === decodedToken.uid)) {
+      visibleEntries.push({ ...viewer, rank: viewerRank });
+    }
 
-    const entries = visibleUsers.map((entry, index) => {
+    const viewerProfile = viewer
+      ? (await db.collection("users").doc(decodedToken.uid).get()).data() || {}
+      : {};
+    const entries = visibleEntries.map((entry) => {
       const isCurrentUser = entry.userId === decodedToken.uid;
-
-      const profile = userProfiles[index].data() || {};
-
       return {
-        rank:
-          rankedUsers.findIndex(
-            (rankedUser) => rankedUser.userId === entry.userId,
-          ) + 1,
-
+        rank: entry.rank,
         name: isCurrentUser
-          ? profile.displayName || decodedToken.name || "You"
+          ? viewerProfile.displayName
+            || decodedToken.name
+            || "You"
           : `Student ${entry.userId.slice(-6).toUpperCase()}`,
-
         averageScore: entry.averageScore,
-
         attemptCount: entry.attemptCount,
-
         isCurrentUser,
       };
     });
 
-    return res.json({ entries, participantCount: rankedUsers.length });
+    return res.json({
+      entries,
+      participantCount: participantCountSnapshot.data().count,
+    });
   } catch (error) {
     console.error("Leaderboard error:", error);
 
@@ -1081,7 +1110,7 @@ export const leaderboard = onRequest(async (req, res) => {
 });
 
 export const recommendations = onRequest(
-  { secrets: [geminiApiKey] },
+  { cors: true, secrets: [geminiApiKey] },
   async (req, res) => {
     setCorsHeaders(res);
 
@@ -1271,7 +1300,7 @@ const DAILY_AI_CHAT_MESSAGE_LIMIT = 15;
 const AI_CHAT_MODEL = "gemini-3.5-flash-lite";
 
 export const aiChat = onRequest(
-  { secrets: [geminiApiKey], maxInstances: 10, timeoutSeconds: 60 },
+  { cors: true, secrets: [geminiApiKey], maxInstances: 10, timeoutSeconds: 60 },
   async (req, res) => {
     setCorsHeaders(res);
     if (req.method === "OPTIONS") return res.status(204).send("");

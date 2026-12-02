@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   ArrowRight,
   CalendarDays,
@@ -15,7 +15,12 @@ import {
 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
-import { authorizeParentReportExport, getMockAttempts } from "../../services/studyContentService";
+import {
+  authorizeParentReportExport,
+  getAllMockAttempts,
+  getMockAttemptSummary,
+  getMockAttemptsPage,
+} from "../../services/studyContentService";
 
 // Subject metadata
 const SUBJECT_METADATA = {
@@ -53,16 +58,21 @@ const downloadCsv = (filename, rows) => {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-const buildParentSummary = (attempts) => {
-  const orderedAttempts = sortAttemptsNewestFirst(attempts);
-  if (orderedAttempts.length === 0) return "No completed mock exams yet.";
+const createReportExportId = () => {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    const randomValues = new Uint32Array(4);
+    crypto.getRandomValues(randomValues);
+    return `report-${Array.from(randomValues, (value) => value.toString(36)).join("-")}`;
+  }
+  return `report-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+};
 
-  const average = Math.round(
-    orderedAttempts.reduce((sum, attempt) => sum + (Number(attempt.score) || 0), 0) / orderedAttempts.length
-  );
-  const latest = orderedAttempts[0];
-
-  return `BECE Prep progress: ${orderedAttempts.length} completed mock exams; overall average ${average}%. Latest: ${latest.subjectName || "Mock"} ${latest.year || ""}, ${Number(latest.score) || 0}%.`;
+const buildParentSummary = (summary, latestAttempt) => {
+  const attemptCount = Number(summary?.attemptCount) || 0;
+  if (!attemptCount) return "No completed mock exams yet.";
+  if (!latestAttempt) return `BECE Prep progress: ${attemptCount} completed mock exams; overall average ${Number(summary.averageScore) || 0}%.`;
+  return `BECE Prep progress: ${attemptCount} completed mock exams; overall average ${Number(summary.averageScore) || 0}%. Latest: ${latestAttempt.subjectName || "Mock"} ${latestAttempt.year || ""}, ${Number(latestAttempt.score) || 0}%.`;
 };
 
 const shareOrCopy = async (text) => {
@@ -100,8 +110,8 @@ const getStatusColor = (status) => {
 };
 
 // Process attempts into report data
-function processReportData(attempts) {
-  if (!attempts || attempts.length === 0) {
+function processReportData(attempts, summary) {
+  if ((!attempts || attempts.length === 0) && !summary?.attemptCount) {
     return {
       stats: [
         { label: "Reports Generated", value: "0", helper: "Start a mock exam", icon: <FileText size={22} />, color: "text-blue-700 bg-blue-50" },
@@ -114,28 +124,43 @@ function processReportData(attempts) {
       subjectData: [],
       reports: [],
       recommendation: null,
+      attemptCount: 0,
     };
   }
 
   const orderedAttempts = sortAttemptsNewestFirst(attempts);
 
   // Calculate stats
-  const avgScore = Math.round(orderedAttempts.reduce((sum, attempt) => sum + (Number(attempt.score) || 0), 0) / orderedAttempts.length);
+  const attemptCount = Number(summary?.attemptCount) || orderedAttempts.length;
+  const avgScore = summary?.averageScore ?? Math.round(orderedAttempts.reduce((sum, attempt) => sum + (Number(attempt.score) || 0), 0) / orderedAttempts.length);
   const overallGrade = getGrade(avgScore);
 
   // Group by subject
   const subjectScores = {};
-  orderedAttempts.forEach((attempt) => {
-    const subject = attempt.subjectName || "Unknown";
-    if (!subjectScores[subject]) {
-      subjectScores[subject] = [];
-    }
-    subjectScores[subject].push(Number(attempt.score) || 0);
+  Object.values(summary?.subjectStats || {}).forEach((subjectStats) => {
+    const subject = subjectStats.subjectName || "Unknown";
+    const current = subjectScores[subject] || { totalScore: 0, attemptCount: 0 };
+    subjectScores[subject] = {
+      totalScore: current.totalScore + (Number(subjectStats.totalScore) || 0),
+      attemptCount: current.attemptCount + (Number(subjectStats.attemptCount) || 0),
+    };
   });
+  if (!Object.keys(summary?.subjectStats || {}).length && orderedAttempts.length) {
+    orderedAttempts.forEach((attempt) => {
+      const subject = attempt.subjectName || "Unknown";
+      const current = subjectScores[subject] || { totalScore: 0, attemptCount: 0 };
+      subjectScores[subject] = {
+        totalScore: current.totalScore + (Number(attempt.score) || 0),
+        attemptCount: current.attemptCount + 1,
+      };
+    });
+  }
 
   // Create subject data for report
   const subjectData = Object.entries(subjectScores).map(([subject, scores]) => {
-    const avgSubjectScore = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
+    const avgSubjectScore = scores.attemptCount
+      ? Math.round(scores.totalScore / scores.attemptCount)
+      : 0;
     const status = getStatus(avgSubjectScore);
     return [
       subject,
@@ -157,12 +182,12 @@ function processReportData(attempts) {
 
   // Generate recommendation
   const bestSubject = Object.entries(subjectScores).reduce((best, [subject, scores]) => {
-    const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
+    const avg = scores.attemptCount ? scores.totalScore / scores.attemptCount : 0;
     return !best || avg > best.avg ? { subject, avg } : best;
   }, null);
 
   const worstSubject = Object.entries(subjectScores).reduce((worst, [subject, scores]) => {
-    const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
+    const avg = scores.attemptCount ? scores.totalScore / scores.attemptCount : 0;
     return !worst || avg < worst.avg ? { subject, avg } : worst;
   }, null);
 
@@ -173,7 +198,7 @@ function processReportData(attempts) {
   const stats = [
     {
       label: "Reports Generated",
-      value: attempts.length.toString(),
+      value: attemptCount.toString(),
       helper: "Mock exams completed",
       icon: <FileText size={22} />,
       color: "text-blue-700 bg-blue-50",
@@ -187,7 +212,7 @@ function processReportData(attempts) {
     },
     {
       label: "Mock Reports",
-      value: attempts.length.toString(),
+      value: attemptCount.toString(),
       helper: "Ready to review",
       icon: <FileBarChart size={22} />,
       color: "text-purple-700 bg-purple-50",
@@ -208,6 +233,7 @@ function processReportData(attempts) {
     subjectData,
     reports,
     recommendation,
+    attemptCount,
   };
 }
 
@@ -227,38 +253,58 @@ function formatDate(timestamp) {
 function Report() {
   const { user, isPremium, userProfile } = useAuth();
   const location = useLocation();
-  const { data: attempts = [], isLoading: attemptsLoading } = useQuery({
-    queryKey: ["mock-attempts", user?.uid],
-    queryFn: () => getMockAttempts(user.uid),
+  const now = new Date();
+  const monthKey = now.toISOString().slice(0, 7);
+  const attemptsQuery = useInfiniteQuery({
+    queryKey: ["mock-attempts", user?.uid, "report"],
+    queryFn: ({ pageParam }) => getMockAttemptsPage(user.uid, pageParam),
+    initialPageParam: null,
+    getNextPageParam: (lastPage) => lastPage.hasMore ? lastPage.nextCursor : undefined,
+    enabled: Boolean(user?.uid) && isPremium,
+  });
+  const summaryQuery = useQuery({
+    queryKey: ["mock-attempt-summary", user?.uid],
+    queryFn: () => getMockAttemptSummary(user.uid),
     enabled: Boolean(user?.uid),
   });
   const [expandedReportId, setExpandedReportId] = useState(null);
   const [shareMessage, setShareMessage] = useState("");
   const [parentExportsOverride, setParentExportsOverride] = useState(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
   const parentExportsRemaining = parentExportsOverride ?? userProfile?.parentExportsRemaining ?? 0;
 
   const isYearlyPlan = isPremium && userProfile?.billingCycle === "yearly";
-  const now = new Date();
-  const visibleAttempts = isPremium ? attempts : attempts.filter((attempt) => {
-    const date = getAttemptDate(attempt.completedAt);
-    return date && date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth();
-  });
-  const reportData = processReportData(visibleAttempts);
+  const attempts = attemptsQuery.data?.pages.flatMap((page) => page.attempts) || [];
+  const visibleAttempts = attempts;
+  const rawSummary = summaryQuery.data;
+  const monthSummary = rawSummary?.monthlyStats?.[monthKey];
+  const reportSummary = isPremium
+    ? rawSummary
+    : monthSummary
+      ? {
+          ...monthSummary,
+          averageScore: monthSummary.attemptCount
+            ? Math.round(monthSummary.totalScore / monthSummary.attemptCount)
+            : 0,
+        }
+      : null;
+  const reportData = processReportData(visibleAttempts, reportSummary);
+  const attemptsLoading = (isPremium && attemptsQuery.isPending) || summaryQuery.isPending;
+  const attemptsError = (isPremium && attemptsQuery.isError && !attemptsQuery.data) || summaryQuery.isError;
   const focusSubject = location.state?.focusSubject;
   const handleShare = async () => {
     if (!isYearlyPlan) {
       setShareMessage("Parent report sharing is included with Pro Yearly.");
       return;
     }
-    const exportId = typeof crypto !== "undefined" && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `report-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const exportId = createReportExportId();
     let authorized = false;
     try {
       const authorization = await authorizeParentReportExport(exportId);
       authorized = true;
       setParentExportsOverride(authorization.parentExportsRemaining);
-      setShareMessage(await shareOrCopy(buildParentSummary(attempts)));
+      setShareMessage(await shareOrCopy(buildParentSummary(rawSummary, attempts[0])));
     } catch (error) {
       if (authorized) {
         try {
@@ -272,17 +318,29 @@ function Report() {
       else setShareMessage(error.message || "Unable to share the report from this browser. Your export allowance has been restored where possible.");
     }
   };
-  const handleExportCsv = () => downloadCsv("bece-progress-report.csv", [
-    ["Subject", "Year", "Score", "Correct", "Total Questions", "Completed At"],
-    ...sortAttemptsNewestFirst(attempts).map((attempt) => [
-      attempt.subjectName,
-      attempt.year,
-      Number(attempt.score) || 0,
-      Number(attempt.correctCount) || 0,
-      Number(attempt.totalQuestions) || 0,
-      getAttemptDate(attempt.completedAt)?.toISOString() || "",
-    ]),
-  ]);
+  const handleExportCsv = async () => {
+    setExportError("");
+    setIsExporting(true);
+    try {
+      const allAttempts = await getAllMockAttempts(user.uid);
+      downloadCsv("bece-progress-report.csv", [
+        ["Subject", "Year", "Score", "Correct", "Total Questions", "Completed At"],
+        ...sortAttemptsNewestFirst(allAttempts).map((attempt) => [
+          attempt.subjectName,
+          attempt.year,
+          Number(attempt.score) || 0,
+          Number(attempt.correctCount) || 0,
+          Number(attempt.totalQuestions) || 0,
+          getAttemptDate(attempt.completedAt)?.toISOString() || "",
+        ]),
+      ]);
+    } catch (error) {
+      console.error("Unable to export report history:", error);
+      setExportError("Your report could not be exported. Please try again.");
+    } finally {
+      setIsExporting(false);
+    }
+  };
   const handleDownloadAttempt = (attempt) => downloadCsv(
     `${String(attempt.subjectName || "mock").toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${attempt.year || "report"}.csv`,
     [
@@ -298,6 +356,21 @@ function Report() {
     ]
   );
   const handlePrint = () => window.print();
+
+  if (attemptsLoading) {
+    return <p role="status" className="py-12 text-center text-sm font-semibold text-slate-500">Loading your reports…</p>;
+  }
+  if (attemptsError) {
+    return (
+      <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-6 text-red-800">
+        <p className="font-bold">Your report data could not be loaded.</p>
+        <button type="button" className="mt-3 font-bold underline" onClick={() => {
+          if (isPremium) attemptsQuery.refetch();
+          summaryQuery.refetch();
+        }}>Retry</button>
+      </div>
+    );
+  }
 
   return (
     <div id="report-print-area" className="space-y-8 pb-10">
@@ -354,23 +427,27 @@ function Report() {
 
       <section className="grid grid-cols-1 gap-8 xl:grid-cols-[1fr_340px]">
         <main className="space-y-8">
-          <div id="report-summary"><TermReportPreview reportData={reportData} isLoading={attemptsLoading} attempts={visibleAttempts} onShare={handleShare} onExport={handleExportCsv} canExport={isPremium} canShare={isYearlyPlan} /></div>
+          <div id="report-summary"><TermReportPreview reportData={reportData} isLoading={attemptsLoading} onShare={handleShare} onExport={handleExportCsv} canExport={isPremium} canShare={isYearlyPlan} isExporting={isExporting} /></div>
           {isPremium
             ? <ReportList reports={reportData.reports} isLoading={attemptsLoading} attempts={visibleAttempts} expandedReportId={expandedReportId} setExpandedReportId={setExpandedReportId} onDownloadAttempt={handleDownloadAttempt} />
             : <article className="rounded-3xl border border-blue-100 bg-blue-50 p-6"><h2 className="text-xl font-black text-blue-950">Detailed reports are part of Pro</h2><p className="mt-2 text-sm text-blue-900">Your free plan includes this month’s summary. Upgrade for full history, detailed readiness reports, and exports.</p></article>}
+          {isPremium && attemptsQuery.isFetchNextPageError && (
+            <p role="alert" className="text-sm font-semibold text-red-700">Older results could not be loaded. <button type="button" className="underline" onClick={() => attemptsQuery.fetchNextPage()}>Retry</button></p>
+          )}
+          {exportError && <p role="alert" className="text-sm font-semibold text-red-700">{exportError}</p>}
         </main>
 
         <aside className="space-y-6">
           <RecommendationCard recommendation={reportData.recommendation} />
           {isYearlyPlan && <ParentShareCard onShare={handleShare} shareMessage={shareMessage} remaining={parentExportsRemaining} />}
-          {isPremium && <ReportSchedule attempts={visibleAttempts} />}
+          {isPremium && <ReportSchedule attempts={visibleAttempts} attemptCount={reportData.attemptCount} />}
         </aside>
       </section>
     </div>
   );
 }
 
-function TermReportPreview({ reportData, isLoading, attempts, onShare, onExport, canExport, canShare }) {
+function TermReportPreview({ reportData, isLoading, onShare, onExport, canExport, canShare, isExporting }) {
   if (isLoading) {
     return (
       <article className="rounded-3xl border border-slate-100 bg-white p-6 shadow-sm">
@@ -382,7 +459,7 @@ function TermReportPreview({ reportData, isLoading, attempts, onShare, onExport,
     );
   }
 
-  if (!attempts || attempts.length === 0) {
+  if (!reportData.attemptCount) {
     return (
       <article className="rounded-3xl border border-dashed border-slate-200 bg-slate-50 p-8 text-center shadow-sm">
         <FileBarChart className="mx-auto text-slate-300" size={44} />
@@ -403,14 +480,14 @@ function TermReportPreview({ reportData, isLoading, attempts, onShare, onExport,
             Overall Academic Report
           </h2>
           <p className="mt-1 text-sm text-gray-500">
-            Based on {attempts.length} mock exam{attempts.length !== 1 ? "s" : ""} completed
+            Based on {reportData.attemptCount} mock exam{reportData.attemptCount !== 1 ? "s" : ""} completed
           </p>
         </div>
         <div className="report-print-hidden flex gap-2">
           {canShare && <IconButton label="Share summary" onClick={onShare}>
             <Share2 size={18} />
           </IconButton>}
-          {canExport && <IconButton label="Download CSV" onClick={onExport}>
+          {canExport && <IconButton label="Download CSV" onClick={onExport} disabled={isExporting}>
             <Download size={18} />
           </IconButton>}
           {canExport && <IconButton label="View summary" onClick={() => document.getElementById("report-summary")?.scrollIntoView({ behavior: "smooth" })}>
@@ -616,7 +693,7 @@ function ParentShareCard({ onShare, shareMessage, remaining }) {
   );
 }
 
-function ReportSchedule({ attempts }) {
+function ReportSchedule({ attempts, attemptCount }) {
   const latestAttempt = sortAttemptsNewestFirst(attempts)[0];
   const latestDate = latestAttempt ? getAttemptDate(latestAttempt.completedAt) : null;
   const dateLabel = latestDate
@@ -636,21 +713,22 @@ function ReportSchedule({ attempts }) {
       </div>
       <p className="mt-6 text-sm leading-relaxed text-gray-600">
         {latestAttempt
-          ? `${attempts.length} saved mock ${attempts.length === 1 ? "result" : "results"}. Your report updates when a new mock is completed.`
+          ? `${attemptCount} saved mock ${attemptCount === 1 ? "result" : "results"}. Your report updates when a new mock is completed.`
           : "Complete a mock exam to generate a report from your saved results."}
       </p>
     </article>
   );
 }
 
-function IconButton({ label, onClick, children }) {
+function IconButton({ label, onClick, disabled = false, children }) {
   return (
     <button
       aria-label={label}
       title={label}
       type="button"
       onClick={onClick}
-      className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-gray-600 transition hover:border-blue-200 hover:text-blue-700"
+      disabled={disabled}
+      className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-gray-600 transition hover:border-blue-200 hover:text-blue-700 disabled:opacity-50"
     >
       {children}
     </button>

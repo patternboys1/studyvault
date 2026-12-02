@@ -54,6 +54,32 @@
         { "fieldPath": "visibleInApp", "mode": "ASCENDING" },
         { "fieldPath": "createdAt", "mode": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "leaderboardEntries",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "averageScore", "mode": "DESCENDING" },
+        { "fieldPath": "attemptCount", "mode": "DESCENDING" },
+        { "fieldPath": "userId", "mode": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardEntries",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "averageScore", "mode": "ASCENDING" },
+        { "fieldPath": "attemptCount", "mode": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "leaderboardEntries",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "averageScore", "mode": "ASCENDING" },
+        { "fieldPath": "attemptCount", "mode": "ASCENDING" },
+        { "fieldPath": "userId", "mode": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

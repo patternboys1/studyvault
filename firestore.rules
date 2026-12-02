@@ -62,6 +62,11 @@ service cloud.firestore {
       allow create, delete: if false;
     }
 
+    match /leaderboardEntries/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if false;
+    }
+
     match /users/{userId}/{subcollection}/{documentId} {
       allow read, write: if false;
     }

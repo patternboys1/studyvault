@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Download,
@@ -8,7 +8,11 @@ import {
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
-import { getMockAttempts } from "../../services/studyContentService";
+import {
+  getAllMockAttempts,
+  getMockAttemptSummary,
+  getMockAttemptsPage,
+} from "../../services/studyContentService";
 
 // Subject metadata with colors
 const SUBJECT_METADATA = {
@@ -75,8 +79,8 @@ function getScoreTrendBuckets(scoreTrends, period) {
 }
 
 // Process attempts data for analytics
-function processAttemptsData(attempts) {
-  if (!attempts || attempts.length === 0) {
+function processAttemptsData(attempts, summary) {
+  if ((!attempts || attempts.length === 0) && !summary?.attemptCount) {
     return {
       scoreTrends: [],
       subjectScores: {},
@@ -98,19 +102,29 @@ function processAttemptsData(attempts) {
 
   // Subject scores - grouped by subject
   const subjectScores = {};
-  sortedAttempts.forEach((attempt) => {
-    const subject = attempt.subjectName || "Unknown";
-    if (!subjectScores[subject]) {
-      subjectScores[subject] = { scores: [], attempts: 0 };
-    }
-    subjectScores[subject].scores.push(Number(attempt.score) || 0);
-    subjectScores[subject].attempts += 1;
+  Object.values(summary?.subjectStats || {}).forEach((subjectStats) => {
+    const subject = subjectStats.subjectName || "Unknown";
+    const current = subjectScores[subject] || { totalScore: 0, attempts: 0 };
+    subjectScores[subject] = {
+      totalScore: current.totalScore + (Number(subjectStats.totalScore) || 0),
+      attempts: current.attempts + (Number(subjectStats.attemptCount) || 0),
+    };
   });
+  if (!Object.keys(summary?.subjectStats || {}).length && sortedAttempts.length) {
+    sortedAttempts.forEach((attempt) => {
+      const subject = attempt.subjectName || "Unknown";
+      const current = subjectScores[subject] || { totalScore: 0, attempts: 0 };
+      subjectScores[subject] = {
+        totalScore: current.totalScore + (Number(attempt.score) || 0),
+        attempts: current.attempts + 1,
+      };
+    });
+  }
 
   // Calculate average scores for each subject
   Object.keys(subjectScores).forEach((subject) => {
     const data = subjectScores[subject];
-    const avg = Math.round(data.scores.reduce((a, b) => a + b, 0) / data.scores.length);
+    const avg = data.attempts ? Math.round(data.totalScore / data.attempts) : 0;
     subjectScores[subject].averageScore = avg;
   });
 
@@ -133,8 +147,8 @@ function processAttemptsData(attempts) {
 }
 
 // Calculate study metrics
-function calculateStudyMetrics(attempts) {
-  if (!attempts || attempts.length === 0) {
+function calculateStudyMetrics(attempts, summary) {
+  if ((!attempts || attempts.length === 0) && !summary?.attemptCount) {
     return {
       totalHours: 0,
       averageScore: 0,
@@ -142,12 +156,12 @@ function calculateStudyMetrics(attempts) {
     };
   }
 
-  const avgScore = Math.round(attempts.reduce((total, attempt) => total + (Number(attempt.score) || 0), 0) / attempts.length);
+  const avgScore = summary?.averageScore ?? Math.round(attempts.reduce((total, attempt) => total + (Number(attempt.score) || 0), 0) / attempts.length);
   const latestAttempt = [...attempts].sort((first, second) =>
     (toAttemptDate(second.completedAt)?.getTime() || 0)
       - (toAttemptDate(first.completedAt)?.getTime() || 0)
-  )[0];
-  const lastDate = toAttemptDate(latestAttempt.completedAt);
+  )[0] || summary?.recentAttempts?.[0];
+  const lastDate = toAttemptDate(latestAttempt?.completedAt);
   const daysAgo = lastDate ? Math.floor((new Date() - lastDate) / (1000 * 60 * 60 * 24)) : null;
 
   let lastAttemptDate;
@@ -163,51 +177,89 @@ function calculateStudyMetrics(attempts) {
     lastAttemptDate = lastDate.toLocaleDateString();
   }
 
-  const questionsAnswered = attempts.reduce((total, attempt) => total + (Number(attempt.answeredCount) || 0), 0);
+  const questionsAnswered = summary?.answeredCount ?? attempts.reduce((total, attempt) => total + (Number(attempt.answeredCount) || 0), 0);
 
   return {
     questionsAnswered,
     averageScore: avgScore,
     lastAttemptDate,
+    attemptCount: summary?.attemptCount ?? attempts.length,
   };
 }
 
 function Performance() {
   const { user, isPremium } = useAuth();
   const navigate = useNavigate();
-  const { data: attempts = [], isLoading: attemptsLoading } = useQuery({
-    queryKey: ["mock-attempts", user?.uid],
-    queryFn: () => getMockAttempts(user.uid),
+  const attemptsQuery = useInfiniteQuery({
+    queryKey: ["mock-attempts", user?.uid, "paged"],
+    queryFn: ({ pageParam }) => getMockAttemptsPage(user.uid, pageParam),
+    initialPageParam: null,
+    getNextPageParam: (lastPage) => lastPage.hasMore ? lastPage.nextCursor : undefined,
+    enabled: Boolean(user?.uid) && isPremium,
+  });
+  const summaryQuery = useQuery({
+    queryKey: ["mock-attempt-summary", user?.uid],
+    queryFn: () => getMockAttemptSummary(user.uid),
     enabled: Boolean(user?.uid),
   });
+  const attempts = attemptsQuery.data?.pages.flatMap((page) => page.attempts) || [];
+  const attemptsLoading = (isPremium && attemptsQuery.isPending) || summaryQuery.isPending;
+  const summary = summaryQuery.data;
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
 
-  const handleExportReport = () => {
-    if (!attempts.length) return;
+  const handleExportReport = async () => {
+    setExportError("");
+    setIsExporting(true);
+    try {
+      const allAttempts = await getAllMockAttempts(user.uid);
+      if (!allAttempts.length) return;
 
-    const csvRows = [
-      ["subjectName", "score", "correctCount", "totalQuestions", "completedAt"],
-      ...attempts.map((attempt) => [
-        attempt.subjectName || "",
-        attempt.score || 0,
-        attempt.correctCount || 0,
-        attempt.totalQuestions || 0,
-        attempt.completedAt ? new Date(attempt.completedAt.toDate?.() ?? attempt.completedAt).toISOString() : "",
-      ]),
-    ];
+      const csvRows = [
+        ["subjectName", "score", "correctCount", "totalQuestions", "completedAt"],
+        ...allAttempts.map((attempt) => [
+          attempt.subjectName || "",
+          attempt.score || 0,
+          attempt.correctCount || 0,
+          attempt.totalQuestions || 0,
+          attempt.completedAt ? new Date(attempt.completedAt.toDate?.() ?? attempt.completedAt).toISOString() : "",
+        ]),
+      ];
 
-    const csvString = csvRows.map((row) => row.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const blob = new Blob([csvString], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "bece-performance-report.csv";
-    link.click();
-    URL.revokeObjectURL(url);
+      const csvString = csvRows.map((row) => row.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(",")).join("\n");
+      const blob = new Blob([csvString], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "bece-performance-report.csv";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      console.error("Unable to export performance history:", error);
+      setExportError("Your report could not be exported. Please try again.");
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   // Process attempts data for analytics
-  const analytics = processAttemptsData(attempts);
-  const basicMetrics = calculateStudyMetrics(attempts);
+  const analytics = processAttemptsData(attempts, summary);
+  const basicMetrics = calculateStudyMetrics(attempts, summary);
+
+  if (attemptsLoading) {
+    return <p role="status" className="py-12 text-center text-sm font-semibold text-slate-500">Loading your performance data…</p>;
+  }
+  if ((isPremium && attemptsQuery.isError && !attemptsQuery.data) || summaryQuery.isError) {
+    return (
+      <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-6 text-red-800">
+        <p className="font-bold">Your performance data could not be loaded.</p>
+        <button type="button" className="mt-3 font-bold underline" onClick={() => {
+          if (isPremium) attemptsQuery.refetch();
+          summaryQuery.refetch();
+        }}>Retry</button>
+      </div>
+    );
+  }
 
   if (!isPremium) {
     return (
@@ -217,7 +269,7 @@ function Performance() {
           <p className="mt-2 text-base text-gray-500">Your basic progress at a glance.</p>
         </section>
         <section className="grid gap-4 sm:grid-cols-3">
-          <BasicMetric label="Mock exams" value={attempts.length} />
+          <BasicMetric label="Mock exams" value={summary?.attemptCount ?? attempts.length} />
           <BasicMetric label="Average score" value={`${basicMetrics.averageScore}%`} />
           <BasicMetric label="Questions answered" value={basicMetrics.questionsAnswered || 0} />
         </section>
@@ -245,10 +297,11 @@ function Performance() {
           <button
             type="button"
             onClick={handleExportReport}
+            disabled={isExporting}
             className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 text-sm font-black text-gray-700 shadow-sm transition hover:border-blue-200 hover:text-blue-700"
           >
             <Download size={16} />
-            Export Report
+            {isExporting ? "Preparing export…" : "Export Report"}
           </button>
           <button
             type="button"
@@ -261,19 +314,28 @@ function Performance() {
       </section>
 
       <section className="grid grid-cols-1 gap-6 xl:grid-cols-[320px_1fr]">
-        <ExamReadiness attempts={attempts} />
-        <ScoreTrends analytics={analytics} />
+        <ExamReadiness attempts={attempts} summary={summary} />
+        <ScoreTrends analytics={analytics} hasMore={attemptsQuery.hasNextPage} />
       </section>
 
       <section className="grid grid-cols-1 gap-6 xl:grid-cols-[1fr_320px]">
         <SubjectBreakdown analytics={analytics} />
-        <StudyPattern attempts={attempts} />
+        <StudyPattern attempts={attempts} summary={summary} />
       </section>
 
       <section className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <TopicInsights analytics={analytics} />
-        <MockHistory attempts={attempts} isLoading={attemptsLoading} />
+        <MockHistory
+          attempts={attempts}
+          isLoading={attemptsLoading}
+          hasMore={attemptsQuery.hasNextPage}
+          isLoadingMore={attemptsQuery.isFetchingNextPage}
+          onLoadMore={() => attemptsQuery.fetchNextPage()}
+          loadMoreError={attemptsQuery.isFetchNextPageError}
+          onRetryLoadMore={() => attemptsQuery.fetchNextPage()}
+        />
       </section>
+      {exportError && <p role="alert" className="text-sm font-semibold text-red-700">{exportError}</p>}
     </div>
   );
 }
@@ -282,10 +344,11 @@ function BasicMetric({ label, value }) {
   return <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><p className="text-sm font-bold text-gray-500">{label}</p><p className="mt-2 text-3xl font-black text-gray-950">{value}</p></article>;
 }
 
-function ExamReadiness({ attempts }) {
-  const averageScore = attempts.length
+function ExamReadiness({ attempts, summary }) {
+  const averageScore = summary?.averageScore ?? (attempts.length
     ? Math.round(attempts.reduce((total, attempt) => total + (attempt.score || 0), 0) / attempts.length)
-    : 0;
+    : 0);
+  const attemptCount = summary?.attemptCount ?? attempts.length;
   const readinessLabel = averageScore >= 80 ? "Excellent" : averageScore >= 60 ? "Progressing" : "Keep Practising";
   const readinessColor = averageScore >= 80 ? "text-emerald-700" : averageScore >= 60 ? "text-blue-700" : "text-orange-700";
   const readinessBg = averageScore >= 80 ? "#047857" : averageScore >= 60 ? "#1e40af" : "#ea580c";
@@ -307,13 +370,13 @@ function ExamReadiness({ attempts }) {
       </div>
 
       <p className="mx-auto mt-7 max-w-56 text-base leading-relaxed text-gray-700">
-        {attempts.length ? `Based on ${attempts.length} completed objective mock${attempts.length === 1 ? "" : "s"}.` : "Complete an objective mock to see your real readiness score."}
+        {attemptCount ? `Based on ${attemptCount} completed objective mock${attemptCount === 1 ? "" : "s"}.` : "Complete an objective mock to see your real readiness score."}
       </p>
     </article>
   );
 }
 
-function ScoreTrends({ analytics }) {
+function ScoreTrends({ analytics, hasMore }) {
   const [period, setPeriod] = useState("monthly");
   const scoreTrends = getScoreTrendBuckets(analytics.scoreTrends, period);
 
@@ -324,7 +387,7 @@ function ScoreTrends({ analytics }) {
           <h2 className="text-2xl font-black text-gray-950">Score Trends</h2>
           <p className="mt-1 text-sm text-gray-500">
             {scoreTrends.length > 0
-              ? `Average mock score by ${period === "monthly" ? "month" : "week"}`
+              ? `Average mock score by ${period === "monthly" ? "month" : "week"}${hasMore ? " (loaded history only)" : ""}`
               : `No attempts in the last six ${period === "monthly" ? "months" : "weeks"}`}
           </p>
         </div>
@@ -409,15 +472,16 @@ function SubjectBreakdown({ analytics }) {
   );
 }
 
-function StudyPattern({ attempts }) {
+function StudyPattern({ attempts, summary }) {
   // Calculate study metrics from attempts
-  const studyMetrics = calculateStudyMetrics(attempts);
+  const studyMetrics = calculateStudyMetrics(attempts, summary);
+  const attemptCount = summary?.attemptCount ?? attempts.length;
 
   return (
     <article className="rounded-2xl border border-slate-200 bg-white p-7 shadow-sm">
       <h2 className="text-2xl font-black text-gray-950">Study Pattern</h2>
       
-      {attempts.length > 0 ? (
+      {attemptCount > 0 ? (
         <>
           <div className="mx-auto mt-7 flex h-32 w-32 flex-col items-center justify-center rounded-full border-4 border-emerald-300 bg-emerald-300 text-emerald-950 shadow-inner">
             <p className="text-3xl font-black">{studyMetrics.questionsAnswered}</p>
@@ -426,7 +490,7 @@ function StudyPattern({ attempts }) {
 
           <div className="mt-8 flex items-center justify-between">
             <p className="font-medium text-gray-600">Exams Taken</p>
-            <p className="font-black text-gray-950">{attempts.length}</p>
+            <p className="font-black text-gray-950">{attemptCount}</p>
           </div>
 
           <div className="mt-4 flex items-center justify-between">
@@ -502,8 +566,16 @@ function InsightColumn({ icon, title, color, rows, rowClass }) {
   );
 }
 
-function MockHistory({ attempts, isLoading }) {
-  const recentAttempts = attempts.slice(0, 5);
+function MockHistory({
+  attempts,
+  isLoading,
+  hasMore,
+  isLoadingMore,
+  onLoadMore,
+  loadMoreError,
+  onRetryLoadMore,
+}) {
+  const recentAttempts = attempts;
 
   const formatDate = (timestamp) => {
     if (!timestamp) return "Unknown date";
@@ -545,6 +617,12 @@ function MockHistory({ attempts, isLoading }) {
           </div>
         ))}
       </div> : <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-7 text-center text-sm font-medium text-gray-500">Your completed objective mocks will appear here.</div>}
+      {loadMoreError && <p role="alert" className="mt-4 text-sm font-semibold text-red-700">Older attempts could not be loaded. <button type="button" className="underline" onClick={onRetryLoadMore}>Retry</button></p>}
+      {hasMore && (
+        <button type="button" onClick={onLoadMore} disabled={isLoadingMore} className="mt-5 w-full rounded-lg border border-slate-200 px-4 py-3 text-sm font-bold text-blue-700 disabled:opacity-50">
+          {isLoadingMore ? "Loading older attempts…" : "Load older attempts"}
+        </button>
+      )}
     </article>
   );
 }

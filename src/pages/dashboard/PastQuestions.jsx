@@ -71,12 +71,12 @@ export default function PastQuestions() {
     type: "All Types",
   });
 
-  const { data: subjects = [] } = useQuery({
+  const { data: subjects = [], isError: subjectsError, error: subjectsLoadError, refetch: refetchSubjects } = useQuery({
     queryKey: ["subjects"],
     queryFn: getSubjects,
   });
 
-  const { data: firestorePapers = [], isLoading: papersLoading, isError: papersError, error: paperLoadError } = useQuery({
+  const { data: firestorePapers = [], isLoading: papersLoading, isError: papersError, error: paperLoadError, refetch: refetchPapers } = useQuery({
     queryKey: ["papers", user?.uid],
     queryFn: getPapers,
     enabled: Boolean(user?.uid),
@@ -91,7 +91,7 @@ export default function PastQuestions() {
     }
   }, [firestorePapers]);
 
-  const { data: rawQuestions = [], isLoading: questionsLoading } = useQuery({
+  const { data: rawQuestions = [], isLoading: questionsLoading, isError: questionsError, error: questionsLoadError, refetch: refetchQuestions } = useQuery({
     queryKey: ["questions", selectedPaper?.subjectId, selectedPaper?.year, filters.type],
     queryFn: () => getQuestionsByPaper(selectedPaper.subjectId, selectedPaper.year, filters.type),
     enabled: mode === "practice" && Boolean(selectedPaper?.subjectId),
@@ -132,6 +132,9 @@ export default function PastQuestions() {
         onBack={() => setMode("library")}
         paper={selectedPaper}
         questions={questions}
+        isError={questionsError}
+        error={questionsLoadError}
+        onRetry={refetchQuestions}
         isPremium={isPremium}
         onUpgrade={() => navigate("/dashboard/upgrade")}
       />
@@ -145,6 +148,12 @@ export default function PastQuestions() {
         <p className="mt-2 text-gray-500">Access BECE Pasco history. Built for the student Community.</p>
       </header>
 
+      {subjectsError && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+          <span>Unable to load subjects: {subjectsLoadError?.message || "Please try again."}</span>
+          <button type="button" className="ml-3 font-bold underline" onClick={() => refetchSubjects()}>Retry</button>
+        </div>
+      )}
       <div className="rounded-2xl border border-gray-100 bg-white p-4 shadow-sm grid gap-3 md:grid-cols-4">
         <FilterDropdown 
           label="Subject" 
@@ -176,6 +185,7 @@ export default function PastQuestions() {
         {papersError ? (
           <div role="alert" className="col-span-full rounded-2xl border border-red-200 bg-red-50 p-6 text-center font-semibold text-red-800">
             Unable to load past papers: {paperLoadError?.message || "Please try again."}
+            <button type="button" className="ml-3 underline" onClick={() => refetchPapers()}>Retry</button>
           </div>
         ) : papersLoading ? (
           <div role="status" aria-live="polite" className="col-span-full flex items-center justify-center gap-3 py-20 text-sm font-semibold text-slate-500">
@@ -208,14 +218,15 @@ export default function PastQuestions() {
   );
 }
 
-function PracticeMode({ onBack, paper, questions, isLoading, isPremium, onUpgrade }) {
+function PracticeMode({ onBack, paper, questions, isLoading, isError, error, onRetry, isPremium, onUpgrade }) {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [selectedAnswers, setSelectedAnswers] = useState({});
   const [revealedSolutions, setRevealedSolutions] = useState({});
 
   const question = questions[currentIndex];
   if (isLoading) return <div className="p-20 text-center font-bold">Loading questions...</div>;
-  if (!question) return <div className="p-20 text-center">Questions offline.</div>;
+  if (isError) return <div role="alert" className="p-20 text-center text-red-800">Unable to load questions: {error?.message || "Please try again."}<button type="button" className="ml-3 underline" onClick={() => onRetry()}>Retry</button></div>;
+  if (!question) return <div className="p-20 text-center">No questions are available for this paper.</div>;
 
   const isTheory = !question.options || question.options.length === 0;
   const questionId = question.id || `q-${currentIndex}`;

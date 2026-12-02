@@ -31,18 +31,24 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Install Functions dependencies
+        run: npm ci --prefix functions
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
 
       - name: Build site
         env:
-          VITE_PAYSTACK_PUBLIC_KEY: ${{ vars.VITE_PAYSTACK_PUBLIC_KEY || 'pk_test_c46e03248bd2014b3f8627821942614e2d8f72d7' }}
+          VITE_PAYSTACK_PUBLIC_KEY: ${{ vars.VITE_PAYSTACK_PUBLIC_KEY }}
         run: |
-          if [[ ! "$VITE_PAYSTACK_PUBLIC_KEY" =~ ^pk_(test|live)_ ]]; then
-            echo "::error::A valid Paystack public key is required before deploying."
+          if [[ ! "$VITE_PAYSTACK_PUBLIC_KEY" =~ ^pk_live_ ]]; then
+            echo "::error::Set the VITE_PAYSTACK_PUBLIC_KEY Actions variable to a Paystack live public key before deploying."
             exit 1
-          fi
-          if [[ "$VITE_PAYSTACK_PUBLIC_KEY" =~ ^pk_test_ ]]; then
-            echo "::warning::Paystack test mode is active. Transactions will not charge real money."
           fi
           npm run build:github-pages
 

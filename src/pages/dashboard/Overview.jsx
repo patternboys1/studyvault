@@ -18,7 +18,10 @@ import {
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
-import { getMockAttempts } from "../../services/studyContentService";
+import {
+  getMockAttemptSummary,
+  getMockAttemptsPage,
+} from "../../services/studyContentService";
 import StatCard from "../../components/StatCard";
 import SubjectCard from "../../components/SubjectCard";
 import AIFocusCard from "../../components/AIFocusCard";
@@ -48,8 +51,8 @@ const parseAttemptDate = (value) => {
 };
 
 // Process mock attempts data
-function processOverviewData(attempts) {
-  if (!attempts || attempts.length === 0) {
+function processOverviewData(attempts, summary) {
+  if ((!attempts || attempts.length === 0) && !summary?.attemptCount) {
     return {
       totalQuestionsAnswered: 0,
       mockExamsTaken: 0,
@@ -70,27 +73,50 @@ function processOverviewData(attempts) {
   });
 
   // Calculate stats
-  const mockCount = orderedAttempts.length;
-  const avgScore = Math.round(orderedAttempts.reduce((sum, attempt) => sum + (Number(attempt.score) || 0), 0) / orderedAttempts.length);
-
-  // Group by subject
-  const subjectScores = {};
-  orderedAttempts.forEach((attempt) => {
-    const subject = attempt.subjectName || "Unknown";
-    if (!subjectScores[subject]) {
-      subjectScores[subject] = [];
-    }
-    subjectScores[subject].push({
-      score: attempt.score || 0,
-      correctCount: attempt.correctCount || 0,
-      totalQuestions: attempt.totalQuestions || 0,
-    });
+  const groupedSubjects = {};
+  Object.values(summary?.subjectStats || {}).forEach((subjectStats) => {
+    const subject = subjectStats.subjectName || "Unknown";
+    const current = groupedSubjects[subject] || {
+      totalScore: 0,
+      attemptCount: 0,
+      recentScores: [],
+    };
+    groupedSubjects[subject] = {
+      totalScore: current.totalScore + (Number(subjectStats.totalScore) || 0),
+      attemptCount: current.attemptCount + (Number(subjectStats.attemptCount) || 0),
+      recentScores: [...current.recentScores, ...(subjectStats.recentScores || [])]
+        .sort((first, second) =>
+          (parseAttemptDate(second.completedAt)?.getTime() || 0)
+            - (parseAttemptDate(first.completedAt)?.getTime() || 0)
+        ),
+    };
   });
+  if (!summary?.subjectStats) {
+    orderedAttempts.forEach((attempt) => {
+      const subject = attempt.subjectName || "Unknown";
+      const current = groupedSubjects[subject] || {
+        totalScore: 0,
+        attemptCount: 0,
+        recentScores: [],
+      };
+      groupedSubjects[subject] = {
+        totalScore: current.totalScore + (Number(attempt.score) || 0),
+        attemptCount: current.attemptCount + 1,
+        recentScores: [...current.recentScores, {
+          id: attempt.id,
+          score: Number(attempt.score) || 0,
+          completedAt: attempt.completedAt,
+        }],
+      };
+    });
+  }
 
   // Calculate subject data
-  const subjects = Object.entries(subjectScores).map(([name, scores]) => {
-    const avgSubjectScore = Math.round(scores.reduce((s, a) => s + a.score, 0) / scores.length);
-    const lastScore = scores[0].score;
+  const subjects = Object.entries(groupedSubjects).map(([name, subjectStats]) => {
+    const avgSubjectScore = subjectStats.attemptCount
+      ? Math.round(subjectStats.totalScore / subjectStats.attemptCount)
+      : 0;
+    const lastScore = Number(subjectStats.recentScores[0]?.score) || 0;
     const mastery = avgSubjectScore;
     const status = avgSubjectScore >= 80 ? "Strong" : avgSubjectScore >= 60 ? "Average" : "Critical";
 
@@ -117,7 +143,16 @@ function processOverviewData(attempts) {
       .slice(index + 1)
       .find((olderAttempt) => olderAttempt.subjectName === attempt.subjectName);
     const score = Number(attempt.score) || 0;
-    const scoreDifference = previousAttempt ? score - (Number(previousAttempt.score) || 0) : null;
+    const groupedSubject = groupedSubjects[attempt.subjectName || "Unknown"];
+    const summaryAttemptIndex = groupedSubject?.recentScores.findIndex((item) => item.id === attempt.id) ?? -1;
+    const summaryPreviousScore = summaryAttemptIndex >= 0
+      ? Number(groupedSubject.recentScores[summaryAttemptIndex + 1]?.score)
+      : null;
+    const scoreDifference = previousAttempt
+      ? score - (Number(previousAttempt.score) || 0)
+      : Number.isFinite(summaryPreviousScore)
+        ? score - summaryPreviousScore
+        : null;
 
     return {
       id: attempt.id,
@@ -140,17 +175,20 @@ function processOverviewData(attempts) {
   }));
 
   // Calculate streak (consecutive days)
-  const uniqueDates = new Set();
-  orderedAttempts.forEach((attempt) => {
+  const uniqueDates = new Set(orderedAttempts.map((attempt) => {
     const date = parseAttemptDate(attempt.completedAt);
-    if (!date) return;
-    const dateString = date.toISOString().split("T")[0];
-    uniqueDates.add(dateString);
-  });
-  const streak = Math.min(uniqueDates.size, 7); // Max 7-day streak
+    return date?.toISOString().split("T")[0];
+  }).filter(Boolean));
+  const streak = summary?.recentDays?.length ?? Math.min(uniqueDates.size, 7);
 
-  // Estimate questions answered
-  const totalQuestions = orderedAttempts.reduce((sum, attempt) => sum + (Number(attempt.totalQuestions) || 0), 0);
+  const mockCount = summary?.attemptCount ?? orderedAttempts.length;
+  const avgScore = summary?.averageScore ?? (orderedAttempts.length
+    ? Math.round(orderedAttempts.reduce((sum, attempt) => sum + (Number(attempt.score) || 0), 0) / orderedAttempts.length)
+    : 0);
+  const totalQuestions = summary?.totalQuestions ?? orderedAttempts.reduce(
+    (sum, attempt) => sum + (Number(attempt.totalQuestions) || 0),
+    0,
+  );
 
   return {
     totalQuestionsAnswered: totalQuestions,
@@ -191,9 +229,14 @@ const Overview = () => {
   const navigate = useNavigate();
   const firstName = user?.displayName?.split(" ")[0] || "Student";
 
-  const { data: attempts = [] } = useQuery({
-    queryKey: ["mock-attempts", user?.uid],
-    queryFn: () => getMockAttempts(user.uid),
+  const attemptsQuery = useQuery({
+    queryKey: ["mock-attempts", user?.uid, "recent"],
+    queryFn: () => getMockAttemptsPage(user.uid),
+    enabled: Boolean(user?.uid),
+  });
+  const summaryQuery = useQuery({
+    queryKey: ["mock-attempt-summary", user?.uid],
+    queryFn: () => getMockAttemptSummary(user.uid),
     enabled: Boolean(user?.uid),
   });
 
@@ -207,7 +250,8 @@ const Overview = () => {
     enabled: Boolean(user?.uid),
   });
 
-  const data = processOverviewData(attempts);
+  const attempts = attemptsQuery.data?.attempts || [];
+  const data = processOverviewData(attempts, summaryQuery.data);
   const leaderboard = leaderboardData?.entries || [];
 
   const handleSubjectAction = (subjectName) => {
@@ -259,6 +303,19 @@ const Overview = () => {
           </div>
         </div>
       </section>
+
+      {(attemptsQuery.isPending || summaryQuery.isPending) && (
+        <p role="status" className="text-sm font-semibold text-slate-500">Loading your study data…</p>
+      )}
+      {(attemptsQuery.isError || summaryQuery.isError) && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+          <span>Your study data could not be loaded. Please try again.</span>
+          <button type="button" className="font-bold underline" onClick={() => {
+            attemptsQuery.refetch();
+            summaryQuery.refetch();
+          }}>Retry</button>
+        </div>
+      )}
 
       <section className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
         <StatCard

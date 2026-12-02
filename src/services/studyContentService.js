@@ -1,8 +1,13 @@
 import { 
   collection, 
+  doc,
+  getDoc,
   getDocs, 
+  limit,
   query, 
   orderBy,
+  startAfter,
+  where,
 } from "firebase/firestore";
 import { auth, db } from "../firebase/firebase";
 
@@ -39,18 +44,13 @@ function mapSnapshot(snapshot) {
  * Fetches all active subjects for the library
  */
 export async function getSubjects() {
-  try {
-    const subjectsRef = collection(db, "subjects");
-    const snapshot = await getDocs(subjectsRef);
-    const subjects = mapSnapshot(snapshot);
+  const subjectsRef = collection(db, "subjects");
+  const snapshot = await getDocs(subjectsRef);
+  const subjects = mapSnapshot(snapshot);
 
-    return subjects
-      .filter((subject) => subject.isActive)
-      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  } catch (error) {
-    console.error("Error fetching subjects:", error);
-    return [];
-  }
+  return subjects
+    .filter((subject) => subject.isActive)
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 }
 
 /**
@@ -122,10 +122,41 @@ export async function authorizeParentReportExport(exportId, action = "authorize"
   return callFunction("authorizeParentReportExport", { exportId, action });
 }
 
-export async function getMockAttempts(userId) {
-  if (!userId) return [];
+export const MOCK_ATTEMPTS_PAGE_SIZE = 50;
 
+export async function getMockAttemptsPage(userId, cursor = null, cutoff = null) {
+  if (!userId) throw new Error("Sign in to load your mock attempts.");
   const attemptsRef = collection(db, "users", userId, "mockAttempts");
-  const snapshot = await getDocs(query(attemptsRef, orderBy("completedAt", "desc")));
-  return mapSnapshot(snapshot);
+  const constraints = [orderBy("completedAt", "desc")];
+  if (cutoff) constraints.unshift(where("completedAt", "<=", cutoff));
+  if (cursor) constraints.push(startAfter(cursor));
+  constraints.push(limit(MOCK_ATTEMPTS_PAGE_SIZE));
+
+  const snapshot = await getDocs(query(attemptsRef, ...constraints));
+  return {
+    attempts: mapSnapshot(snapshot),
+    nextCursor: snapshot.docs[snapshot.docs.length - 1] || null,
+    hasMore: snapshot.size === MOCK_ATTEMPTS_PAGE_SIZE,
+  };
+}
+
+export async function getAllMockAttempts(userId) {
+  const firstPage = await getMockAttemptsPage(userId);
+  const attempts = [...firstPage.attempts];
+  const cutoff = firstPage.attempts[0]?.completedAt || null;
+  let cursor = firstPage.nextCursor;
+  let hasMore = firstPage.hasMore;
+  while (hasMore) {
+    const page = await getMockAttemptsPage(userId, cursor, cutoff);
+    attempts.push(...page.attempts);
+    cursor = page.nextCursor;
+    hasMore = page.hasMore;
+  }
+  return attempts;
+}
+
+export async function getMockAttemptSummary(userId) {
+  if (!userId) throw new Error("Sign in to load your study summary.");
+  const summarySnapshot = await getDoc(doc(db, "leaderboardEntries", userId));
+  return summarySnapshot.exists() ? summarySnapshot.data() : null;
 }
