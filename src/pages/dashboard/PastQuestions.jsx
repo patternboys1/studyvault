@@ -83,6 +83,14 @@ export default function PastQuestions() {
   });
 
   const selectedPaper = firestorePapers.find((paper) => paper.id === selectedPaperId);
+  const availableYears = useMemo(
+    () => [...new Set(
+      firestorePapers
+        .map((paper) => String(paper?.year ?? ""))
+        .filter((year) => /^\d{4}$/.test(year))
+    )].sort((first, second) => Number(second) - Number(first)),
+    [firestorePapers]
+  );
 
   // Debugging logs to verify Firestore handshake
   useEffect(() => {
@@ -164,7 +172,7 @@ export default function PastQuestions() {
         <FilterDropdown 
           label="Year" 
           value={filters.year} 
-          options={["All Years", "2026", "2025", "2024", "2023", "2022", "2021", "2020"]} 
+          options={["All Years", ...availableYears]}
           onChange={(v) => setFilters(f => ({ ...f, year: v }))} 
         />
         <FilterDropdown 
